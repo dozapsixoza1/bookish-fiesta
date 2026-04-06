@@ -1,0 +1,784 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Tiegram — Панель владельца</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
+
+<!-- Firebase SDKs -->
+<script type="module">
+  import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js';
+  import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut }
+    from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js';
+  import { getFirestore, collection, query, orderBy, limit, onSnapshot,
+           doc, updateDoc, deleteDoc, getDocs, addDoc, serverTimestamp,
+           where, getCountFromServer }
+    from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js';
+
+  // ── ВСТАВЬ СВОИ ДАННЫЕ FIREBASE НИЖЕ ──────────────────────────────────────
+  const firebaseConfig = {
+  apiKey: "AIzaSyAEjjo5zAHglstpg4La2roi1nIeGMlIjoc",
+  authDomain: "tiegram.firebaseapp.com",
+  projectId: "tiegram",
+  storageBucket: "tiegram.firebasestorage.app",
+  messagingSenderId: "1063187894726",
+  appId: "1:1063187894726:android:51bbb0082c3a444d6ea2c7"
+};
+  // ─────────────────────────────────────────────────────────────────────────
+
+  const app  = initializeApp(firebaseConfig);
+  const auth = getAuth(app);
+  const db   = getFirestore(app);
+
+  // ── Auth gate ─────────────────────────────────────────────────────────────
+  onAuthStateChanged(auth, async (user) => {
+    if (!user) { showView('login'); return; }
+
+    // Verify owner flag in Firestore
+    const userDoc = await import('https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js')
+      .then(m => m.getDoc(doc(db, 'users', user.uid)));
+
+    if (!userDoc.exists() || !userDoc.data().isOwner) {
+      await signOut(auth);
+      showError('login', 'Нет прав администратора');
+      return;
+    }
+
+    window._adminUid = user.uid;
+    showView('dashboard');
+    loadStats();
+    listenUsers();
+    listenChats();
+    listenLogs();
+  });
+
+  // ── Login ─────────────────────────────────────────────────────────────────
+  window.doLogin = async () => {
+    const email    = document.getElementById('email').value;
+    const password = document.getElementById('password').value;
+    try {
+      await signInWithEmailAndPassword(auth, email, password);
+    } catch(e) {
+      showError('login', 'Неверный email или пароль');
+    }
+  };
+
+  window.doLogout = async () => {
+    await signOut(auth);
+    showView('login');
+  };
+
+  // ── Stats ─────────────────────────────────────────────────────────────────
+  async function loadStats() {
+    const [users, chats, banned, premium] = await Promise.all([
+      getCountFromServer(collection(db, 'users')),
+      getCountFromServer(collection(db, 'chats')),
+      getCountFromServer(query(collection(db, 'users'), where('isBanned', '==', true))),
+      getCountFromServer(query(collection(db, 'users'), where('isPremium', '==', true))),
+    ]);
+    document.getElementById('stat-users').textContent    = users.data().count;
+    document.getElementById('stat-chats').textContent    = chats.data().count;
+    document.getElementById('stat-banned').textContent   = banned.data().count;
+    document.getElementById('stat-premium').textContent  = premium.data().count;
+  }
+
+  // ── Users realtime ────────────────────────────────────────────────────────
+  function listenUsers() {
+    const q = query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(100));
+    onSnapshot(q, snap => {
+      const tbody = document.getElementById('users-tbody');
+      tbody.innerHTML = '';
+      snap.forEach(d => {
+        const u = d.data();
+        const tr = document.createElement('tr');
+        tr.className = u.isBanned ? 'banned' : '';
+        tr.innerHTML = `
+          <td>
+            <div class="user-cell">
+              <div class="avatar">${(u.nickname||'?')[0].toUpperCase()}</div>
+              <div>
+                <div class="name">${esc(u.nickname || '—')}
+                  ${u.isVerified ? '<span class="badge blue">✓</span>' : ''}
+                  ${u.isPremium  ? `<span class="badge gold">${u.premiumEmoji||'⭐'} ${u.premiumType||''}</span>` : ''}
+                  ${u.isOwner    ? '<span class="badge red">OWNER</span>' : ''}
+                </div>
+                <div class="sub">${u.username ? '@'+u.username : ''}  ${u.phone||''}</div>
+              </div>
+            </div>
+          </td>
+          <td><code class="uid">${d.id.substring(0,12)}…</code></td>
+          <td>${u.isBanned ? '<span class="badge red">Заблокирован</span>' : '<span class="badge green">Активен</span>'}</td>
+          <td>
+            <div class="actions">
+              ${u.isBanned
+                ? `<button class="btn sm" onclick="unban('${d.id}')">Разбан</button>`
+                : `<button class="btn sm red" onclick="ban('${d.id}')">Бан</button>`}
+              <button class="btn sm" onclick="toggleVerify('${d.id}', ${!u.isVerified})">${u.isVerified?'✗ Верифик.':'✓ Верифик.'}</button>
+              <button class="btn sm gold" onclick="openPremium('${d.id}', '${u.premiumType||''}')">Premium</button>
+            </div>
+          </td>`;
+        tbody.appendChild(tr);
+      });
+    });
+  }
+
+  // ── Chats realtime ────────────────────────────────────────────────────────
+  function listenChats() {
+    const q = query(collection(db, 'chats'), orderBy('updatedAt', 'desc'), limit(50));
+    onSnapshot(q, snap => {
+      const tbody = document.getElementById('chats-tbody');
+      tbody.innerHTML = '';
+      snap.forEach(d => {
+        const c = d.data();
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td>
+            <div class="name">${esc(c.name||'—')}
+              ${c.isVerified ? '<span class="badge blue">✓</span>' : ''}
+            </div>
+            <div class="sub">${c.type||'direct'} · ${(c.memberIds||[]).length} участников</div>
+          </td>
+          <td><code class="uid">${d.id.substring(0,12)}…</code></td>
+          <td>
+            <div class="actions">
+              <button class="btn sm" onclick="toggleChatVerify('${d.id}', ${!c.isVerified})">${c.isVerified?'✗ Верифик.':'✓ Верифик.'}</button>
+              <button class="btn sm red" onclick="removeChat('${d.id}')">Удалить</button>
+            </div>
+          </td>`;
+        tbody.appendChild(tr);
+      });
+    });
+  }
+
+  // ── Logs realtime ─────────────────────────────────────────────────────────
+  function listenLogs() {
+    const q = query(collection(db, 'adminLogs'), orderBy('timestamp', 'desc'), limit(50));
+    onSnapshot(q, snap => {
+      const tbody = document.getElementById('logs-tbody');
+      tbody.innerHTML = '';
+      snap.forEach(d => {
+        const l = d.data();
+        const ts = l.timestamp?.toDate?.()?.toLocaleString('ru') || '—';
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td>${ts}</td>
+          <td><span class="badge blue">${esc(l.action)}</span></td>
+          <td><pre class="log-data">${esc(JSON.stringify(l.data, null, 2))}</pre></td>`;
+        tbody.appendChild(tr);
+      });
+    });
+  }
+
+  // ── User actions ──────────────────────────────────────────────────────────
+  window.ban = async (uid) => {
+    const reason = prompt('Причина блокировки:') || 'Нарушение правил';
+    if (reason === null) return;
+    await updateDoc(doc(db, 'users', uid), {
+      isBanned: true, banReason: reason, bannedAt: serverTimestamp(), bannedBy: window._adminUid
+    });
+    await logAction('ban_user', { targetUid: uid, reason });
+    loadStats();
+  };
+
+  window.unban = async (uid) => {
+    await updateDoc(doc(db, 'users', uid), {
+      isBanned: false, banReason: null, bannedAt: null, bannedBy: null
+    });
+    await logAction('unban_user', { targetUid: uid });
+    loadStats();
+  };
+
+  window.toggleVerify = async (uid, verified) => {
+    await updateDoc(doc(db, 'users', uid), { isVerified: verified });
+    await logAction('verify_user', { targetUid: uid, verified });
+  };
+
+  window.openPremium = (uid, current) => {
+    document.getElementById('premium-uid').value = uid;
+    document.getElementById('premium-type').value = current || '';
+    document.getElementById('premium-modal').style.display = 'flex';
+  };
+
+  window.closePremium = () => {
+    document.getElementById('premium-modal').style.display = 'none';
+  };
+
+  window.savePremium = async () => {
+    const uid   = document.getElementById('premium-uid').value;
+    const type  = document.getElementById('premium-type').value;
+    const emoji = document.getElementById('premium-emoji').value || '⭐';
+
+    await updateDoc(doc(db, 'users', uid), {
+      isPremium: !!type, premiumType: type || null, premiumEmoji: emoji || null
+    });
+    if (type) {
+      await import('https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js')
+        .then(m => m.setDoc(doc(db, 'badges', uid), {
+          uid, type, emoji, grantedBy: window._adminUid, grantedAt: serverTimestamp()
+        }));
+    }
+    await logAction('set_premium', { targetUid: uid, type, emoji });
+    closePremium();
+    loadStats();
+  };
+
+  // ── Chat actions ──────────────────────────────────────────────────────────
+  window.toggleChatVerify = async (chatId, verified) => {
+    await updateDoc(doc(db, 'chats', chatId), { isVerified: verified });
+    await logAction('verify_chat', { chatId, verified });
+  };
+
+  window.removeChat = async (chatId) => {
+    if (!confirm('Удалить чат? Это нельзя отменить.')) return;
+    await deleteDoc(doc(db, 'chats', chatId));
+    await logAction('delete_chat', { chatId });
+    loadStats();
+  };
+
+  // ── Broadcast ─────────────────────────────────────────────────────────────
+  window.sendBroadcast = async () => {
+    const text = document.getElementById('broadcast-text').value.trim();
+    if (!text) return;
+    await addDoc(collection(db, 'broadcasts'), {
+      text, sentBy: window._adminUid, createdAt: serverTimestamp()
+    });
+    await logAction('broadcast', { text });
+    document.getElementById('broadcast-text').value = '';
+    showToast('📢 Broadcast отправлен!');
+  };
+
+  // ── Helpers ───────────────────────────────────────────────────────────────
+  async function logAction(action, data) {
+    await addDoc(collection(db, 'adminLogs'), {
+      action, data, performedBy: window._adminUid, timestamp: serverTimestamp()
+    });
+  }
+
+  function esc(s) {
+    return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  }
+</script>
+
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  :root {
+    --bg:     #0d0f14;
+    --panel:  #13161e;
+    --card:   #1a1d27;
+    --border: #252836;
+    --accent: #5b7fff;
+    --gold:   #f5c518;
+    --red:    #ff4757;
+    --green:  #2ed573;
+    --text:   #e8eaf0;
+    --sub:    #6b7280;
+    --font:   'Syne', sans-serif;
+    --mono:   'DM Mono', monospace;
+  }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    min-height: 100vh;
+    display: flex;
+    overflow-x: hidden;
+  }
+
+  /* ── Login ─────────────────────────────────────────────── */
+  #login {
+    display: none;
+    place-items: center;
+    width: 100vw;
+    height: 100vh;
+    background: radial-gradient(ellipse at 60% 40%, #1a2240 0%, #0d0f14 70%);
+  }
+  .login-box {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    padding: 48px 40px;
+    width: 380px;
+    text-align: center;
+  }
+  .login-logo {
+    width: 72px; height: 72px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, var(--accent), #8b5fff);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 28px; margin: 0 auto 20px;
+  }
+  .login-box h1 { font-size: 22px; margin-bottom: 4px; }
+  .login-box p  { color: var(--sub); font-size: 13px; margin-bottom: 28px; }
+  .error-msg { color: var(--red); font-size: 13px; margin-bottom: 12px; min-height: 20px; }
+
+  input[type=email], input[type=password], input[type=text], textarea, select {
+    width: 100%;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 14px;
+    padding: 12px 16px;
+    outline: none;
+    transition: border-color .2s;
+    margin-bottom: 12px;
+  }
+  input:focus, textarea:focus, select:focus { border-color: var(--accent); }
+
+  /* ── Dashboard ─────────────────────────────────────────── */
+  #dashboard { display: none; flex: 1; flex-direction: row; }
+
+  /* Sidebar */
+  .sidebar {
+    width: 220px;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    padding: 24px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    position: sticky; top: 0; height: 100vh;
+  }
+  .sidebar-logo {
+    display: flex; align-items: center; gap: 10px;
+    padding: 0 8px 20px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 16px;
+  }
+  .sidebar-logo .logo-icon {
+    width: 36px; height: 36px; border-radius: 50%;
+    background: linear-gradient(135deg, var(--accent), #8b5fff);
+    display: flex; align-items: center; justify-content: center; font-size: 16px;
+  }
+  .sidebar-logo span { font-size: 16px; font-weight: 800; }
+  .sidebar-logo small { display: block; color: var(--sub); font-size: 10px; letter-spacing: 2px; }
+
+  .nav-item {
+    display: flex; align-items: center; gap: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    cursor: pointer;
+    font-size: 14px;
+    color: var(--sub);
+    transition: all .2s;
+    border: none; background: none; width: 100%; text-align: left; font-family: var(--font);
+  }
+  .nav-item:hover, .nav-item.active {
+    background: var(--card);
+    color: var(--text);
+  }
+  .nav-item.active { color: var(--accent); }
+  .nav-item .icon { font-size: 16px; width: 20px; text-align: center; }
+
+  .sidebar-bottom { margin-top: auto; }
+
+  /* Main content */
+  .main {
+    flex: 1;
+    overflow-y: auto;
+    padding: 32px;
+    display: flex; flex-direction: column; gap: 24px;
+  }
+
+  .page { display: none; }
+  .page.active { display: block; }
+
+  .page-header {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 24px;
+  }
+  .page-header h2 { font-size: 24px; font-weight: 800; }
+  .page-header p  { color: var(--sub); font-size: 13px; margin-top: 2px; }
+
+  /* Stats grid */
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 16px;
+    margin-bottom: 28px;
+  }
+  .stat-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 20px;
+  }
+  .stat-card .label { font-size: 12px; color: var(--sub); letter-spacing: .5px; margin-bottom: 8px; }
+  .stat-card .value { font-size: 36px; font-weight: 800; font-family: var(--mono); }
+  .stat-card .icon  { font-size: 20px; margin-bottom: 8px; }
+  .stat-card.blue   .value { color: var(--accent); }
+  .stat-card.gold   .value { color: var(--gold); }
+  .stat-card.red    .value { color: var(--red); }
+  .stat-card.green  .value { color: var(--green); }
+
+  /* Tables */
+  .table-wrap {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    overflow: hidden;
+  }
+  .table-header {
+    padding: 16px 20px;
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .table-header h3 { font-size: 15px; font-weight: 700; }
+  table { width: 100%; border-collapse: collapse; }
+  th {
+    background: var(--panel);
+    padding: 12px 16px;
+    text-align: left;
+    font-size: 11px;
+    color: var(--sub);
+    letter-spacing: 1px;
+    text-transform: uppercase;
+  }
+  td { padding: 14px 16px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+  tr.banned { opacity: 0.5; }
+  tr:hover td { background: rgba(255,255,255,.02); }
+
+  .user-cell { display: flex; align-items: center; gap: 12px; }
+  .avatar {
+    width: 38px; height: 38px;
+    background: linear-gradient(135deg, var(--accent)30, #8b5fff30);
+    border: 1px solid var(--accent)50;
+    border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 700; color: var(--accent); font-size: 14px;
+    flex-shrink: 0;
+  }
+  .name { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .sub  { font-size: 12px; color: var(--sub); margin-top: 2px; font-family: var(--mono); }
+
+  .uid { font-family: var(--mono); font-size: 11px; color: var(--sub); }
+
+  /* Badges */
+  .badge {
+    display: inline-flex; align-items: center;
+    padding: 2px 8px; border-radius: 6px;
+    font-size: 11px; font-weight: 600; white-space: nowrap;
+  }
+  .badge.blue  { background: var(--accent)20; color: var(--accent); }
+  .badge.gold  { background: var(--gold)20;   color: var(--gold);   }
+  .badge.red   { background: var(--red)20;    color: var(--red);    }
+  .badge.green { background: var(--green)20;  color: var(--green);  }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 10px 18px; border-radius: 10px;
+    font-family: var(--font); font-size: 14px; font-weight: 600;
+    cursor: pointer; border: none; transition: all .2s;
+    background: var(--accent); color: #fff;
+  }
+  .btn:hover { opacity: .85; transform: translateY(-1px); }
+  .btn.sm { padding: 6px 12px; font-size: 12px; border-radius: 8px; }
+  .btn.red    { background: var(--red); }
+  .btn.green  { background: var(--green); color: #000; }
+  .btn.gold   { background: var(--gold); color: #000; }
+  .btn.ghost  { background: transparent; border: 1px solid var(--border); color: var(--text); }
+  .btn.ghost:hover { border-color: var(--accent); color: var(--accent); }
+
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+  /* Broadcast */
+  .broadcast-box {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 24px;
+  }
+  .broadcast-box h3 { font-size: 16px; margin-bottom: 4px; }
+  .broadcast-box p  { color: var(--sub); font-size: 13px; margin-bottom: 16px; }
+  textarea { resize: vertical; min-height: 80px; }
+
+  /* Logs */
+  .log-data {
+    font-family: var(--mono); font-size: 11px;
+    color: var(--sub); white-space: pre-wrap; max-width: 300px;
+  }
+
+  /* Modal */
+  .modal-overlay {
+    display: none;
+    position: fixed; inset: 0;
+    background: rgba(0,0,0,.7);
+    place-items: center; z-index: 1000;
+  }
+  .modal {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    padding: 32px;
+    width: 400px;
+  }
+  .modal h3 { margin-bottom: 20px; font-size: 18px; }
+
+  /* Toast */
+  .toast {
+    position: fixed; bottom: 24px; right: 24px;
+    background: var(--green); color: #000;
+    padding: 12px 20px; border-radius: 12px;
+    font-weight: 600; font-size: 14px;
+    transform: translateY(100px); opacity: 0;
+    transition: all .3s; z-index: 9999;
+  }
+  .toast.show { transform: translateY(0); opacity: 1; }
+
+  /* Scrollbar */
+  ::-webkit-scrollbar { width: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+
+  @media (max-width: 900px) {
+    .stats-grid { grid-template-columns: repeat(2, 1fr); }
+    .sidebar { width: 60px; }
+    .sidebar span, .sidebar small, .nav-item span:not(.icon) { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<!-- ── Login View ──────────────────────────────────────────────────────────── -->
+<div id="login">
+  <div class="login-box">
+    <div class="login-logo">👑</div>
+    <h1>Tiegram Admin</h1>
+    <p>Панель управления · Только для владельца</p>
+    <div class="error-msg" id="login-error"></div>
+    <input type="email" id="email" placeholder="Email администратора">
+    <input type="password" id="password" placeholder="Пароль" onkeydown="if(event.key==='Enter')doLogin()">
+    <button class="btn" style="width:100%" onclick="doLogin()">Войти</button>
+  </div>
+</div>
+
+<!-- ── Dashboard ───────────────────────────────────────────────────────────── -->
+<div id="dashboard">
+
+  <!-- Sidebar -->
+  <nav class="sidebar">
+    <div class="sidebar-logo">
+      <div class="logo-icon">🎀</div>
+      <div>
+        <span>Tiegram</span>
+        <small>OWNER PANEL</small>
+      </div>
+    </div>
+
+    <button class="nav-item active" onclick="showPage('overview')" id="nav-overview">
+      <span class="icon">📊</span><span>Обзор</span>
+    </button>
+    <button class="nav-item" onclick="showPage('users')" id="nav-users">
+      <span class="icon">👥</span><span>Пользователи</span>
+    </button>
+    <button class="nav-item" onclick="showPage('chats')" id="nav-chats">
+      <span class="icon">💬</span><span>Чаты</span>
+    </button>
+    <button class="nav-item" onclick="showPage('broadcast')" id="nav-broadcast">
+      <span class="icon">📢</span><span>Broadcast</span>
+    </button>
+    <button class="nav-item" onclick="showPage('logs')" id="nav-logs">
+      <span class="icon">📋</span><span>Логи</span>
+    </button>
+
+    <div class="sidebar-bottom">
+      <button class="nav-item" onclick="doLogout()" style="color:var(--red)">
+        <span class="icon">🚪</span><span>Выйти</span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- Main -->
+  <main class="main">
+
+    <!-- Overview page -->
+    <div class="page active" id="page-overview">
+      <div class="page-header">
+        <div><h2>Обзор платформы</h2><p>Статистика в реальном времени</p></div>
+        <button class="btn ghost" onclick="loadStats()">↻ Обновить</button>
+      </div>
+
+      <div class="stats-grid">
+        <div class="stat-card blue">
+          <div class="icon">👥</div>
+          <div class="label">ПОЛЬЗОВАТЕЛЕЙ</div>
+          <div class="value" id="stat-users">—</div>
+        </div>
+        <div class="stat-card green">
+          <div class="icon">💬</div>
+          <div class="label">ЧАТОВ</div>
+          <div class="value" id="stat-chats">—</div>
+        </div>
+        <div class="stat-card red">
+          <div class="icon">🚫</div>
+          <div class="label">ЗАБЛОКИРОВАННЫХ</div>
+          <div class="value" id="stat-banned">—</div>
+        </div>
+        <div class="stat-card gold">
+          <div class="icon">⭐</div>
+          <div class="label">PREMIUM</div>
+          <div class="value" id="stat-premium">—</div>
+        </div>
+      </div>
+
+      <!-- Quick actions -->
+      <div class="broadcast-box" style="margin-bottom:20px">
+        <h3>⚡ Быстрые действия</h3>
+        <p>Частые операции владельца</p>
+        <div class="actions">
+          <button class="btn" onclick="showPage('users')">👥 Управление юзерами</button>
+          <button class="btn gold" onclick="showPage('broadcast')">📢 Broadcast сообщение</button>
+          <button class="btn ghost" onclick="showPage('logs')">📋 Посмотреть логи</button>
+        </div>
+      </div>
+
+      <!-- Premium types reference -->
+      <div class="table-wrap">
+        <div class="table-header"><h3>🏆 Типы Premium и значки</h3></div>
+        <table>
+          <thead><tr><th>Тип</th><th>Значок</th><th>Описание</th></tr></thead>
+          <tbody>
+            <tr><td><span class="badge blue">premium</span></td><td>⭐</td><td>Стандартный Premium — синяя звезда</td></tr>
+            <tr><td><span class="badge gold">nft</span></td><td>💎</td><td>NFT коллекция — уникальный значок</td></tr>
+            <tr><td><span class="badge gold">vip</span></td><td>👑</td><td>VIP статус — корона</td></tr>
+            <tr><td><span class="badge red">owner_star</span></td><td>🌟</td><td>Звезда владельца — особый статус</td></tr>
+            <tr><td><span class="badge green">verified</span></td><td>✓</td><td>Верификация — галочка как в Telegram</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Users page -->
+    <div class="page" id="page-users">
+      <div class="page-header">
+        <div><h2>Пользователи</h2><p>Управление аккаунтами</p></div>
+      </div>
+      <div class="table-wrap">
+        <div class="table-header">
+          <h3>Все пользователи (последние 100)</h3>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Пользователь</th>
+              <th>UID</th>
+              <th>Статус</th>
+              <th>Действия</th>
+            </tr>
+          </thead>
+          <tbody id="users-tbody">
+            <tr><td colspan="4" style="text-align:center;color:var(--sub);padding:40px">Загрузка…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Chats page -->
+    <div class="page" id="page-chats">
+      <div class="page-header">
+        <div><h2>Чаты и группы</h2><p>Управление чатами</p></div>
+      </div>
+      <div class="table-wrap">
+        <div class="table-header"><h3>Все чаты (последние 50)</h3></div>
+        <table>
+          <thead><tr><th>Название</th><th>ID</th><th>Действия</th></tr></thead>
+          <tbody id="chats-tbody">
+            <tr><td colspan="3" style="text-align:center;color:var(--sub);padding:40px">Загрузка…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Broadcast page -->
+    <div class="page" id="page-broadcast">
+      <div class="page-header">
+        <div><h2>Broadcast</h2><p>Отправить сообщение всем пользователям</p></div>
+      </div>
+      <div class="broadcast-box">
+        <h3>📢 Системное сообщение</h3>
+        <p>Сообщение появится в приложении у всех пользователей</p>
+        <textarea id="broadcast-text" placeholder="Введите текст сообщения…"></textarea>
+        <button class="btn" onclick="sendBroadcast()">📢 Отправить всем</button>
+      </div>
+    </div>
+
+    <!-- Logs page -->
+    <div class="page" id="page-logs">
+      <div class="page-header">
+        <div><h2>Логи действий</h2><p>Последние 50 действий администраторов</p></div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Время</th><th>Действие</th><th>Данные</th></tr></thead>
+          <tbody id="logs-tbody">
+            <tr><td colspan="3" style="text-align:center;color:var(--sub);padding:40px">Загрузка…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+  </main>
+</div>
+
+<!-- Premium Modal -->
+<div class="modal-overlay" id="premium-modal">
+  <div class="modal">
+    <h3>🏆 Назначить Premium</h3>
+    <input type="hidden" id="premium-uid">
+    <label style="font-size:13px;color:var(--sub);display:block;margin-bottom:6px">Тип Premium</label>
+    <select id="premium-type">
+      <option value="">Нет (снять)</option>
+      <option value="premium">⭐ Premium</option>
+      <option value="nft">💎 NFT</option>
+      <option value="vip">👑 VIP</option>
+      <option value="owner_star">🌟 Owner Star</option>
+    </select>
+    <label style="font-size:13px;color:var(--sub);display:block;margin-bottom:6px">Кастомный эмодзи (необязательно)</label>
+    <input type="text" id="premium-emoji" placeholder="⭐ 💎 👑 🔥 …" maxlength="4">
+    <div class="actions" style="margin-top:8px">
+      <button class="btn" onclick="savePremium()">Сохранить</button>
+      <button class="btn ghost" onclick="closePremium()">Отмена</button>
+    </div>
+  </div>
+</div>
+
+<!-- Toast -->
+<div class="toast" id="toast"></div>
+
+<script>
+  function showView(v) {
+    document.getElementById('login').style.display     = v==='login'     ? 'grid' : 'none';
+    document.getElementById('dashboard').style.display = v==='dashboard' ? 'flex' : 'none';
+  }
+
+  function showError(view, msg) {
+    const el = document.getElementById(view+'-error');
+    if (el) el.textContent = msg;
+  }
+
+  function showPage(page) {
+    document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+    document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
+    document.getElementById('page-'+page)?.classList.add('active');
+    document.getElementById('nav-'+page)?.classList.add('active');
+  }
+
+  function showToast(msg) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    setTimeout(() => t.classList.remove('show'), 3000);
+  }
+
+  // Initial state
+  showView('login');
+</script>
+</body>
+  </html>
